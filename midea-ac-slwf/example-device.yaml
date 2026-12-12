@@ -1,0 +1,19 @@
+# Example device file - lives locally in your ESPHome config folder, one per AC.
+substitutions:
+  name: ac-livingroom                       # ESPHome node name (keep your existing one)
+  friendly_name: "AC Living Room SLWF"      # keep unchanged to keep existing HA entity IDs
+  use_address: ac-livingroom.local          # how the dashboard reaches the dongle for OTA
+  wifi_ap_password: !secret ac_ap_password  # fallback hotspot password (min. 8 chars)
+  follow_me_sensor: sensor.living_room_temperature  # room thermometer in HA for Follow-Me
+
+packages:
+  ac:
+    url: https://github.com/onceuponatime78/esphome-configs
+    files: [midea-ac-slwf/midea-slwf-common.yaml]
+    ref: midea-ac-slwf-v1.0                 # pin a tag; raise it to roll out changes
+    refresh: never                          # tags do not change
+
+# Device-specific extras merge into the package, e.g.:
+# switch:
+#   - platform: restart
+#     name: "Restart"

@@ -1,0 +1,419 @@
+# Shared config for the Comfee/Midea ACs on SMLIGHT SLWF-01Pro dongles.
+# Each device file sets these substitutions and includes this file:
+#   name, friendly_name, use_address, follow_me_sensor, wifi_ap_password
+# Defaults for the rest are set here and can be overridden per device.
+substitutions:
+  wifi_ap_ssid: "AC-wifi"
+  # wifi_ap_password has no default on purpose: set it in the device file,
+  # e.g. `wifi_ap_password: !secret ac_ap_password` (min. 8 characters)
+  visual_min_temperature: "17 °C"
+  visual_max_temperature: "30 °C"
+  visual_temperature_step: "1.0 °C"   # units only accept whole degrees (tested)
+
+esphome:
+  name: "${name}"
+  # Friendly names are used where appropriate in Home Assistant
+  friendly_name: "${friendly_name}"
+  # Automatically add the mac address to the name
+  # so you can use a single firmware for all devices
+  name_add_mac_suffix: false
+
+  # This will allow for (future) project identification,
+  # configuration and updates.
+  project:
+    name: SMLIGHT.SLWF-01Pro
+    version: "2.1"
+
+  on_boot:
+    priority: -100
+    then:
+      - if:
+          condition:
+            lambda: "return !isnan(id(follow_me_sensor).state);"
+          then:
+            - logger.log:
+                format: "Follow Me (boot) → %0.0f °C"
+                args: [ 'id(follow_me_sensor).state' ]
+            - midea_ac.follow_me:
+                temperature: !lambda "return id(follow_me_sensor).state;"
+                beeper: false
+
+esp8266:
+  board: esp12e
+
+# This should point to the public location of this yaml file.
+#dashboard_import:
+#  package_import_url: github://smlight-dev/slwf-01pro/slwf-01pro-v2.yaml
+#  import_full_config: false # or true
+
+wifi:
+  use_address: ${use_address}
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "${wifi_ap_ssid}"
+    password: "${wifi_ap_password}"
+
+captive_portal:
+
+# Enable logging
+logger:
+  baud_rate: 0
+
+# Enable Home Assistant API
+api:
+  actions:
+    - action: follow_me
+      variables:
+        temperature: float
+      then:
+        midea_ac.follow_me:
+          temperature: !lambda "return temperature;"
+          beeper: false
+ota:
+  - platform: esphome
+
+globals:
+  # Timestamp of the last valid status frame from the AC (for "AC Link")
+  - id: last_status_ms
+    type: uint32_t
+    initial_value: '0'
+  # Timestamp of the last diagnostic group query and position in the query rotation
+  - id: last_query_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: query_step
+    type: uint8_t
+    initial_value: '0'
+
+uart:
+  id: ac_uart
+  tx_pin: 12
+  rx_pin: 14
+  baud_rate: 9600
+  # Tap on the bytes the midea component reads. Decodes fields that ESPHome
+  # ignores: error code + filter flag (status 0xC0), total energy (group 0x44),
+  # compressor/coil temps (group 0x41) and fan speeds (groups 0x42/0x43).
+  # Groups 0x41-0x43 are queried here, one every 15 s, always right after a
+  # status reply: the AC ignores requests that arrive while it is busy.
+  debug:
+    direction: RX
+    dummy_receiver: false
+    after:
+      timeout: 20ms
+    sequence:
+      - lambda: |-
+          // Midea frame: AA <len> AC ... payload from [10], last byte = checksum
+          const size_t n = bytes.size();
+          if (n < 20 || bytes[0] != 0xAA || bytes[2] != 0xAC || bytes[1] + 1u != n) return;
+          uint8_t sum = 0;
+          for (size_t i = 1; i < n; i++) sum += bytes[i];
+          if (sum != 0) return;                                   // corrupt / partial frame
+
+          auto pub = [](sensor::Sensor *s, float v) {
+            if (!s->has_state() || s->state != v) s->publish_state(v);
+          };
+          auto pubhex = [](text_sensor::TextSensor *s, const uint8_t *p, int len) {
+            std::string t;
+            char b[4];
+            for (int i = 0; i < len; i++) { snprintf(b, sizeof b, i ? " %02X" : "%02X", p[i]); t += b; }
+            if (!s->has_state() || s->state != t) s->publish_state(t);
+          };
+          static uint8_t fault_in = 0, fault_out = 0;
+
+          if (bytes[10] == 0xC0 && n >= 30) {                     // status frame (~2 s)
+            id(last_status_ms) = millis();
+            pub(id(ac_error_code), bytes[26]);
+            id(ac_filter_dirty).publish_state(bytes[23] & 0x20);
+
+            // AC is idle now: send the next diagnostic group query (rotation 41,42,41,43)
+            if (millis() - id(last_query_ms) >= 15000) {
+              static const uint8_t Q41[] = {0xAA, 0x22, 0xAC, 0x8E, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x41, 0x21, 0x01, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0xDB, 0x1B};
+              static const uint8_t Q42[] = {0xAA, 0x22, 0xAC, 0x8E, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x41, 0x21, 0x01, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x9F, 0x56};
+              static const uint8_t Q43[] = {0xAA, 0x22, 0xAC, 0x8E, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x41, 0x21, 0x01, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x54, 0xA0};
+              static const uint8_t *const ROT[] = {Q41, Q42, Q41, Q43};
+              id(ac_uart).write_array(ROT[id(query_step)], sizeof(Q41));
+              id(query_step) = (id(query_step) + 1) % 4;
+              id(last_query_ms) = millis();
+            }
+          } else if (bytes[10] == 0xC1 && bytes[11] == 0x21 && bytes[12] == 0x01 && bytes[13] == 0x41) {
+            // group 1: body = bytes[14..]; temps per midea-local XC141
+            pub(id(ac_compressor_freq), bytes[14]);
+            pub(id(ac_indoor_coil_temp), (bytes[21] - 30) / 2.0f);
+            pub(id(ac_outdoor_coil_temp), (bytes[22] - 50) / 2.0f);
+            id(ac_compressor_running).publish_state(bytes[14] > 0);
+          } else if (bytes[10] == 0xC1 && bytes[11] == 0x21 && bytes[12] == 0x01 && bytes[13] == 0x42) {
+            // group 2 data = bytes[14..]: [0] set fan, [1] actual fan, [2..4] indoor fault bits,
+            // [5..7] frequency-limit bits, [8] load state bits (field map per blaueis-hvacshark, unverified)
+            pub(id(ac_indoor_fan_speed), bytes[15] * 8);           // actual indoor fan, x8 = rpm
+            pubhex(id(ac_indoor_fault_bits), &bytes[16], 3);
+            pubhex(id(ac_freq_limit_bits), &bytes[19], 3);
+            pubhex(id(ac_load_state_bits), &bytes[22], 1);
+            fault_in = bytes[16] | bytes[17] | bytes[18];
+            id(ac_protection_active).publish_state(fault_in || fault_out);
+          } else if (bytes[10] == 0xC1 && bytes[11] == 0x21 && bytes[12] == 0x01 && bytes[13] == 0x43) {
+            // group 3 data = bytes[14..]: [0..4] outdoor fault/protection bits, [5] outdoor state 6,
+            // [6] outdoor fan x8 rpm, [7] EEV x8 steps (0 here), [12] outdoor target frequency
+            pub(id(ac_outdoor_fan_speed), bytes[20] * 8);
+            pub(id(ac_target_freq), bytes[26]);
+            pubhex(id(ac_outdoor_fault_bits), &bytes[14], 6);
+            fault_out = bytes[14] | bytes[15] | bytes[16] | bytes[17] | bytes[18];
+            id(ac_protection_active).publish_state(fault_in || fault_out);
+          } else if (bytes[10] == 0xC1 && bytes[13] == 0x44) {    // power group (~30 s)
+            for (int i = 14; i <= 17; i++)
+              if ((bytes[i] >> 4) > 9 || (bytes[i] & 0x0F) > 9) return;  // not BCD
+            auto bcd = [](uint8_t b) { return (b >> 4) * 10 + (b & 0x0F); };
+            const float kwh = bcd(bytes[14]) * 10000 + bcd(bytes[15]) * 100
+                            + bcd(bytes[16]) + bcd(bytes[17]) / 100.0f;
+            pub(id(ac_total_energy), kwh);
+          }
+
+button:
+  # Self clean via IR (Midea special code 0xA20D, toggle - press again to cancel; checksum added by ESPHome).
+  # On Midea units it usually only starts from standby (AC off) and runs ~20-30 min.
+  - platform: template
+    name: ${friendly_name} Self Clean
+    icon: mdi:spray-bottle
+    on_press:
+      - remote_transmitter.transmit_midea:
+          code: [0xA2, 0x0D, 0xFF, 0xFF, 0xFF]
+  - platform: factory_reset
+    id: factory_reset_btn
+    name: Factory reset
+# "Display toggle" button
+  - platform: template
+    name: ${friendly_name} Display Toggle
+    id: midea_display_toggle
+    icon: mdi:theme-light-dark
+    on_press:
+      midea_ac.display_toggle:
+# "Swing step" button
+  - platform: template
+    name: ${friendly_name} Swing Step
+    id: midea_swing_step
+    icon: mdi:tailwind
+    on_press:
+      midea_ac.swing_step:
+
+climate:
+  - platform: midea
+    name: ${friendly_name}                            # The value of "friendly_name" will be used here
+    id: midea_climate
+    period: 2s                                        # 2 s poll gap leaves room for the extra diagnostic queries
+    timeout: 2s                                       # Optional
+    num_attempts: 3                                   # Optional
+    autoconf: true                                   # Autoconfigure most options.
+    beeper: true                                      # Beep on commands.
+    visual:                                           # Optional. Example of visual settings override.
+      min_temperature: "${visual_min_temperature}"    # min: 17
+      max_temperature: "${visual_max_temperature}"    # max: 30
+      temperature_step: "${visual_temperature_step}"  # min: 0.5
+    #supported_modes:                                  # All capabilities in this section detected by autoconf.
+    #  - FAN_ONLY                                      # This capability is always used.
+    #  - HEAT_COOL
+    #  - COOL
+    #  - HEAT
+    #  - DRY
+    custom_fan_modes:           # not reported by autoconf - test whether the unit reacts
+      - SILENT
+      - TURBO
+    supported_presets:          # SLEEP added explicitly (autoconf only reported ECO/BOOST)
+      - ECO
+      - BOOST
+      - SLEEP
+    #custom_presets:             # All capabilities in this section detected by autoconf.
+    #  - FREEZE_PROTECTION
+    supported_swing_modes:
+      - VERTICAL                # This capability is always used.
+      - HORIZONTAL
+      - BOTH
+    outdoor_temperature:        # Optional. Outdoor temperature sensor (may display incorrect values after long inactivity).
+      name: ${friendly_name} Outdoor Temperature
+    # power_usage: not used - this unit reports 0 W live power (energy counter is decoded via uart debug above)
+    # humidity_setpoint: not used - this is the TARGET humidity, not a measured indoor humidity
+
+switch:
+  - platform: template
+    name: ${friendly_name} Beeper
+    id: midea_beeper
+    icon: mdi:volume-source
+    restore_mode: RESTORE_DEFAULT_OFF
+    optimistic: true
+    turn_on_action:
+      midea_ac.beeper_on:
+    turn_off_action:
+      midea_ac.beeper_off:
+
+# Sensor from HASS for setting up FollowMe temperature
+remote_transmitter:
+  pin: GPIO13                       # For slwf-01pro-v2 dongle
+  carrier_duty_percent: 100%        # 50% for IR LED, 100% for direct connect to TSOP IR receiver output.
+
+sensor:
+  - platform: homeassistant
+    entity_id: ${follow_me_sensor}
+    id: follow_me_sensor
+    filters:
+      - lambda: |-
+          // Drop invalid readings
+          if (isnan(x)) return {};
+          // Round to nearest whole °C
+          int t = (int) roundf(x);
+          // Clamp to the AC's expected range
+          if (t < 17) t = 17;
+          if (t > 30) t = 30;
+          return (float) t;
+      - heartbeat: 60s                   # re-sends Follow-Me every 60 s (replaces the old interval block)
+    on_value:
+      - logger.log:
+          format: "Follow Me → %0.0f °C"
+          args: [ 'x' ]
+      - midea_ac.follow_me:
+          temperature: !lambda "return x;"
+          beeper: false
+
+  - platform: wifi_signal
+    name: ${friendly_name} Wi-Fi Signal
+    update_interval: 60s
+  - platform: uptime
+    name: "Uptime"
+    id: uptime_sec
+    internal: true
+  - platform: template
+    name: ${friendly_name} Uptime Days
+    lambda: |-
+      return (id(uptime_sec).state/60)/60/24;
+    icon: mdi:clock-start
+    unit_of_measurement: days
+    update_interval: 60s
+
+  # Diagnostics decoded from the AC's UART frames (see uart: debug above)
+  - platform: template
+    id: ac_error_code
+    name: ${friendly_name} Error Code
+    icon: mdi:alert-circle-outline
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: ac_total_energy
+    name: ${friendly_name} Energy
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 2
+    update_interval: never
+  - platform: template
+    id: ac_compressor_freq
+    name: ${friendly_name} Compressor Frequency
+    unit_of_measurement: Hz
+    device_class: frequency
+    state_class: measurement
+    icon: mdi:sine-wave
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: ac_indoor_coil_temp
+    name: ${friendly_name} Indoor Coil Temperature
+    unit_of_measurement: °C
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: ac_outdoor_coil_temp
+    name: ${friendly_name} Outdoor Coil Temperature
+    unit_of_measurement: °C
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: ac_indoor_fan_speed
+    name: ${friendly_name} Indoor Fan Speed
+    unit_of_measurement: rpm
+    state_class: measurement
+    icon: mdi:fan
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: ac_target_freq
+    name: ${friendly_name} Compressor Target Frequency
+    unit_of_measurement: Hz
+    device_class: frequency
+    state_class: measurement
+    icon: mdi:sine-wave
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: ac_outdoor_fan_speed
+    name: ${friendly_name} Outdoor Fan Speed
+    unit_of_measurement: rpm
+    state_class: measurement
+    icon: mdi:fan
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+
+# Raw bit fields from the diagnostic groups, as hex. 00 = nothing active.
+text_sensor:
+  - platform: template
+    id: ac_indoor_fault_bits
+    name: ${friendly_name} Indoor Fault Bits
+    icon: mdi:alert-octagon-outline
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: ac_outdoor_fault_bits
+    name: ${friendly_name} Outdoor Fault Bits
+    icon: mdi:alert-octagon-outline
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: ac_freq_limit_bits
+    name: ${friendly_name} Frequency Limit Bits
+    icon: mdi:speedometer-slow
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: ac_load_state_bits
+    name: ${friendly_name} Load State Bits
+    icon: mdi:electric-switch
+    entity_category: diagnostic
+    update_interval: never
+
+binary_sensor:
+  - platform: template
+    id: ac_filter_dirty
+    name: ${friendly_name} Filter
+    device_class: problem
+    entity_category: diagnostic
+  - platform: template
+    id: ac_compressor_running
+    name: ${friendly_name} Compressor Running
+    device_class: running
+  # any indoor or outdoor fault/protection bit set (groups 0x42/0x43)
+  - platform: template
+    id: ac_protection_active
+    name: ${friendly_name} Protection Active
+    device_class: problem
+    entity_category: diagnostic
+  - platform: template
+    name: ${friendly_name} AC Link
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: 'return id(last_status_ms) != 0 && millis() - id(last_status_ms) < 30000;'
+
+# "Power toggle" script
+script:
+  - id: on_button_click
+    then:
+      midea_ac.power_toggle:
+
+
+web_server:
+  port: 80
